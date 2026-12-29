@@ -36,3 +36,13 @@ void gfmul_armv8(uint64_t Xi[2], const uint64_t *Htable)
 	gfmul_armv8_impl(Xi, Htable);
 	LC_NEON_DISABLE;
 }
+
+void gcm_ghash_v8_impl(uint64_t Xi[2], const uint64_t *Htable,
+		       const uint8_t *inp, size_t len);
+void gfmul_armv8_blocks(uint64_t Xi[2], const uint64_t *Htable,
+			const uint8_t *inp, size_t len)
+{
+	LC_NEON_ENABLE;
+	gcm_ghash_v8_impl(Xi, Htable, inp, len);
+	LC_NEON_DISABLE;
+}

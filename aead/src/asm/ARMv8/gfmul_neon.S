@@ -160,11 +160,14 @@ SYM_FUNC_ENTER(gfmul_armv8_impl)
 	RET
 SYM_FUNC_END(gfmul_armv8_impl)
 
-#if 0
-.globl	gcm_ghash_v8
-
+// gcm_ghash_v8 of the CRYPTOGAMS ghashv8-armx module, enabled for
+// Xi = (Xi ^ I[i]) * H over len bytes (a multiple of 16) with
+// the H, H^2, H^3, H^4 table of gfmul_init_armv8_impl, two blocks per
+// reduction below 64 bytes and four blocks per reduction from 64 bytes.
+// Uses only caller-saved registers (x0-x3, x12, v0-v7, v16-v31).
+SYM_FUNC_START(gcm_ghash_v8_impl)
+SYM_FUNC_ENTER(gcm_ghash_v8_impl)
 .align	4
-gcm_ghash_v8:
 	cmp	x3,#64
 	b.hs	.Lgcm_ghash_v8_4x
 	ld1	{v0.2d},[x0]		//load [rotated] Xi
@@ -291,12 +294,9 @@ gcm_ghash_v8:
 	ext	v0.16b,v0.16b,v0.16b,#8
 	st1	{v0.2d},[x0]		//write out Xi
 
-	ret
-#endif
+	RET
 
-#if 0
 .align	4
-gcm_ghash_v8_4x:
 .Lgcm_ghash_v8_4x:
 	ld1	{v0.2d},[x0]		//load [rotated] Xi
 	ld1	{v20.2d,v21.2d,v22.2d},[x1],#48	//load twisted H, ..., H^2
@@ -572,8 +572,8 @@ gcm_ghash_v8_4x:
 #endif
 	st1	{v0.2d},[x0]		//write out Xi
 
-	ret
-#endif
+	RET
+SYM_FUNC_END(gcm_ghash_v8_impl)
 
 .byte	71,72,65,83,72,32,102,111,114,32,65,82,77,118,56,44,32,67,82,89,80,84,79,71,65,77,83,32,98,121,32,60,97,112,112,114,111,64,111,112,101,110,115,115,108,46,111,114,103,62,0
 .align	2

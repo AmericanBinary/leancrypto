@@ -31,6 +31,20 @@ extern "C" {
 void gfmu_x8664(uint64_t a[2], const uint64_t *Htable);
 void gfmu_x8664_init(uint64_t *Htable, const uint64_t H[2]);
 
+#ifndef LINUX_KERNEL
+/*
+ * Multi-block GHASH (gfmul_x86_64_4x.c), user space only: the kernel
+ * build has no PCLMULQDQ intrinsics header and keeps the block-wise
+ * GHASH.
+ */
+#define LC_GCM_X86_64_BLOCKS 1
+/* H^2, H^3, H^4 into Htable[2..7] after gfmu_x8664_init */
+void gfmu_x8664_4x_init(uint64_t *Htable);
+/* Xi = (Xi ^ in[i]) * H for every 16-byte block, len a multiple of 16 */
+void gfmu_x8664_blocks(uint64_t Xi[2], const uint64_t *Htable,
+		       const uint8_t *in, size_t len);
+#endif
+
 #else /* LC_HOST_X86_64 */
 
 static inline void gfmu_x8664(uint64_t a[2], const uint64_t *Htable)

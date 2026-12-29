@@ -139,6 +139,17 @@ if get_option('aes_gcm').enabled()
 					       include_internal_dirs ],
 		)
 		leancrypto_support_libs += leancrypto_aes_gcm_x86_64_lib
+
+		# Multi-block GHASH: PCLMULQDQ and SSSE3 only, so
+		# that no AVX instruction is emitted on a CPU without AVX
+		leancrypto_aes_gcm_x86_64_4x_lib = static_library(
+			'leancrypto_aes_gcm_x86_64_4x_lib',
+			[ 'asm/X86_64/gfmul_x86_64_4x.c' ],
+			c_args: [ '-mpclmul', '-mssse3' ],
+			include_directories: [ include_dirs,
+					       include_internal_dirs ],
+		)
+		leancrypto_support_libs += leancrypto_aes_gcm_x86_64_4x_lib
 	endif
 endif
 

@@ -67,6 +67,42 @@
 
 #define AES_BLOCKSIZE 16
 
+/*
+ * The AES key schedule of the GCM state is an AES-CTR cipher state
+ * (lc_aes_ctr selects AES-NI, ARMv8-CE, RISC-V or C). Single blocks are
+ * encrypted as E(X) = CTR(X) applied to a zero block, and the data are
+ * processed as whole runs of blocks in one call, which lets the
+ * accelerated CTR implementations interleave several AES blocks.
+ */
+static int gcm_aes_ctr(struct lc_aes_gcm_cryptor *ctx,
+		       const uint8_t ctr_block[AES_BLOCKSIZE],
+		       const uint8_t *in, uint8_t *out, size_t len)
+{
+	int ret;
+
+	CKINT(lc_sym_setiv(&ctx->sym_ctx, ctr_block, AES_BLOCKSIZE));
+	CKINT(lc_sym_encrypt(&ctx->sym_ctx, in, out, len));
+
+out:
+	return ret;
+}
+
+/* out = E(K, in) for one block; in may alias out */
+static int gcm_aes_block(struct lc_aes_gcm_cryptor *ctx,
+			 const uint8_t in[AES_BLOCKSIZE],
+			 uint8_t out[AES_BLOCKSIZE])
+{
+	uint8_t ctr_block[AES_BLOCKSIZE];
+	int ret;
+
+	memcpy(ctr_block, in, AES_BLOCKSIZE);
+	memset(out, 0, AES_BLOCKSIZE);
+	ret = gcm_aes_ctr(ctx, ctr_block, out, out, AES_BLOCKSIZE);
+	lc_memset_secure(ctr_block, 0, sizeof(ctr_block));
+
+	return ret;
+}
+
 static int gcm_set_key_iv_nocheck(void *state, const uint8_t *key,
 				  const size_t keylen, const uint8_t *iv,
 				  size_t iv_len);
@@ -309,6 +345,77 @@ static void gcm_mult(struct lc_aes_gcm_cryptor *ctx,
 }
 
 /*
+ * GHASH over whole blocks: for each 16-byte block X of in,
+ * buf = (buf ^ X) * H. len must be a multiple of AES_BLOCKSIZE.
+ */
+static void gcm_ghash_blocks(struct lc_aes_gcm_cryptor *ctx, const uint8_t *in,
+			     size_t len)
+{
+	struct lc_gcm_ctx *gcm_ctx = &ctx->gcm_ctx;
+
+	if (gcm_ctx->gcm_ghash_accel) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wcast-align"
+		/* .buf is aligned to 64 bits, see struct lc_gcm_ctx */
+		gcm_ctx->gcm_ghash_accel((uint64_t *)gcm_ctx->buf, gcm_ctx->HL,
+					 in, len);
+#pragma GCC diagnostic pop
+		return;
+	}
+
+	while (len >= AES_BLOCKSIZE) {
+		xor_64(gcm_ctx->buf, in, AES_BLOCKSIZE);
+		gcm_mult(ctx, gcm_ctx->buf, gcm_ctx->buf);
+		in += AES_BLOCKSIZE;
+		len -= AES_BLOCKSIZE;
+	}
+}
+
+/*
+ * Length in bytes of the run of whole blocks starting at the next counter
+ * value that one CTR call may process. GCM increments only the low 32 bits
+ * of the counter block (inc32 of SP 800-38D) while the CTR implementations
+ * carry into the upper bits, so a run never crosses the point where the low
+ * 32 bits wrap: the two increments agree on every block of the run. The
+ * wrap is only reachable with an IV that is not 96 bits long.
+ */
+static size_t gcm_ctr_run_len(const struct lc_gcm_ctx *gcm_ctx, size_t datalen)
+{
+	uint32_t next = ptr_to_be32(gcm_ctx->y + 12) + 1;
+	uint64_t room = next ? (UINT64_C(1) << 32) - next : (UINT64_C(1) << 32);
+	uint64_t blocks = datalen / AES_BLOCKSIZE;
+
+	if (blocks > room)
+		blocks = room;
+
+	return (size_t)blocks * AES_BLOCKSIZE;
+}
+
+/*
+ * CTR over a run of whole blocks from gcm_ctr_run_len: the keystream starts
+ * at inc32(y), and y is left at the counter value of the last block, as the
+ * block-wise processing leaves it. in may alias out.
+ */
+static int gcm_ctr_run(struct lc_aes_gcm_cryptor *ctx, const uint8_t *in,
+		       uint8_t *out, size_t len)
+{
+	struct lc_gcm_ctx *gcm_ctx = &ctx->gcm_ctx;
+	uint8_t ctr_block[AES_BLOCKSIZE];
+	uint32_t next = ptr_to_be32(gcm_ctx->y + 12) + 1;
+	int ret;
+
+	memcpy(ctr_block, gcm_ctx->y, 12);
+	be32_to_ptr(ctr_block + 12, next);
+	CKINT(gcm_aes_ctr(ctx, ctr_block, in, out, len));
+	be32_to_ptr(gcm_ctx->y + 12,
+		    next + (uint32_t)(len / AES_BLOCKSIZE) - 1);
+
+out:
+	lc_memset_secure(ctr_block, 0, sizeof(ctr_block));
+	return ret;
+}
+
+/*
  * GCM setkey
  *
  * This is called to set the AES-GCM key. It initializes the AES key
@@ -341,16 +448,20 @@ static int gcm_setkey(struct lc_aes_gcm_cryptor *ctx, const uint8_t *key,
 	 */
 	CKINT(lc_sym_init(&ctx->sym_ctx));
 	CKINT(lc_sym_setkey(&ctx->sym_ctx, key, keylen));
-	CKINT(lc_sym_encrypt(&ctx->sym_ctx, h, h, sizeof(h)));
+	CKINT(gcm_aes_block(ctx, h, h));
 
 	H[0] = ptr_to_be64(h);
 	H[1] = ptr_to_be64(h + 8);
+
+	/* Only implementations with a multi-block GHASH set it below */
+	gcm_ctx->gcm_ghash_accel = NULL;
 
 	/* Accelerated GCM init */
 #ifdef LC_HOST_AARCH64
 	if (feat & LC_CPU_FEATURE_ARM_PMULL) {
 		gfmul_init_armv8((uint64_t *)gcm_ctx->HL, H);
 		gcm_ctx->gcm_gmult_accel = gfmul_armv8;
+		gcm_ctx->gcm_ghash_accel = gfmul_armv8_blocks;
 		goto out;
 	} else
 #endif
@@ -358,6 +469,10 @@ static int gcm_setkey(struct lc_aes_gcm_cryptor *ctx, const uint8_t *key,
 	if (feat & LC_CPU_FEATURE_INTEL_PCLMUL) {
 		gfmu_x8664_init((uint64_t *)gcm_ctx->HL, H);
 		gcm_ctx->gcm_gmult_accel = gfmu_x8664;
+#ifdef LC_GCM_X86_64_BLOCKS
+		gfmu_x8664_4x_init((uint64_t *)gcm_ctx->HL);
+		gcm_ctx->gcm_ghash_accel = gfmu_x8664_blocks;
+#endif
 		goto out;
 	} else
 #endif
@@ -402,6 +517,9 @@ static int gcm_setkey(struct lc_aes_gcm_cryptor *ctx, const uint8_t *key,
 	}
 
 out:
+	/* H is the GHASH key */
+	lc_memset_secure(h, 0, sizeof(h));
+	lc_memset_secure(H, 0, sizeof(H));
 	unpoison(key, keylen);
 	return ret;
 }
@@ -477,8 +595,7 @@ static int gcm_setiv(struct lc_aes_gcm_cryptor *ctx, const uint8_t *iv,
 		lc_memset_secure(work_buf, 0, sizeof(work_buf));
 	}
 
-	return lc_sym_encrypt(&ctx->sym_ctx, gcm_ctx->y, gcm_ctx->base_ectr,
-			      sizeof(gcm_ctx->y));
+	return gcm_aes_block(ctx, gcm_ctx->y, gcm_ctx->base_ectr);
 }
 
 static int gcm_set_key_iv_nocheck(void *state, const uint8_t *key,
@@ -519,7 +636,39 @@ static int gcm_set_key_iv(void *state, const uint8_t *key, const size_t keylen,
 
 	gcm_ctx->external_iv = (iv) ? 1 : 0;
 
+	/*
+	 * lc_aead_setkey passes a key without an IV only after storing that
+	 * key in struct lc_aead_ctx, so the schedule derived here belongs to
+	 * the stored key. A key passed together with an IV may differ from
+	 * the stored key: the IV operations then derive the schedule again.
+	 * A failed key setup leaves the flag cleared.
+	 */
+	if (key)
+		gcm_ctx->key_from_stored = 0;
+
 	CKINT(gcm_set_key_iv_nocheck(ctx, key, keylen, iv, iv_len));
+
+	if (key && !iv)
+		gcm_ctx->key_from_stored = 1;
+
+out:
+	return ret;
+}
+
+/*
+ * Derive the AES key schedule and the GHASH key from the key stored in
+ * struct lc_aead_ctx unless they are already derived from it.
+ */
+static int gcm_setkey_stored(struct lc_aead_ctx *ctx)
+{
+	struct lc_aes_gcm_cryptor *cryptor = ctx->aead_state;
+	int ret = 0;
+
+	if (cryptor->gcm_ctx.key_from_stored)
+		return 0;
+
+	CKINT(gcm_setkey(cryptor, ctx->key, ctx->keylen));
+	cryptor->gcm_ctx.key_from_stored = 1;
 
 out:
 	return ret;
@@ -658,14 +807,29 @@ static int gcm_enc_update(void *state, const uint8_t *plaintext,
 			continue;
 		}
 
+		/* Whole blocks: one CTR call and one GHASH pass per run */
+		if (datalen >= AES_BLOCKSIZE) {
+			size_t run = gcm_ctr_run_len(gcm_ctx, datalen);
+
+			CKINT(gcm_ctr_run(ctx, plaintext, ciphertext, run));
+			gcm_ghash_blocks(ctx, ciphertext, run);
+
+			/* Ciphertext is not sensitive any more */
+			unpoison(ciphertext, run);
+
+			datalen -= run;
+			plaintext += run;
+			ciphertext += run;
+			continue;
+		}
+
 		/* increment the context's 128-bit IV||Counter 'y' vector */
 		for (i = AES_BLOCKSIZE; i > 12; i--)
 			if (++gcm_ctx->y[i - 1] != 0)
 				break;
 
 		/* encrypt the context's 'y' vector under the established key */
-		CKINT(lc_sym_encrypt(&ctx->sym_ctx, gcm_ctx->y, gcm_ctx->ectr,
-				     sizeof(gcm_ctx->y)));
+		CKINT(gcm_aes_block(ctx, gcm_ctx->y, gcm_ctx->ectr));
 
 		/*
 		 * XOR the cipher's ouptut vector (ectr) with our plaintext
@@ -753,14 +917,32 @@ static int gcm_dec_update(void *state, const uint8_t *ciphertext,
 			continue;
 		}
 
+		/*
+		 * Whole blocks: GHASH the ciphertext first (it may be
+		 * overwritten by in-place decryption), then one CTR call
+		 */
+		if (datalen >= AES_BLOCKSIZE) {
+			size_t run = gcm_ctr_run_len(gcm_ctx, datalen);
+
+			gcm_ghash_blocks(ctx, ciphertext, run);
+			CKINT(gcm_ctr_run(ctx, ciphertext, plaintext, run));
+
+			/* Plaintext is not sensitive any more */
+			unpoison(plaintext, run);
+
+			datalen -= run;
+			ciphertext += run;
+			plaintext += run;
+			continue;
+		}
+
 		/* increment the context's 128-bit IV||Counter 'y' vector */
 		for (i = 16; i > 12; i--)
 			if (++gcm_ctx->y[i - 1] != 0)
 				break;
 
 		/* encrypt the context's 'y' vector under the established key */
-		CKINT(lc_sym_encrypt(&ctx->sym_ctx, gcm_ctx->y, gcm_ctx->ectr,
-				     sizeof(gcm_ctx->y)));
+		CKINT(gcm_aes_block(ctx, gcm_ctx->y, gcm_ctx->ectr));
 
 		/*
 		 * but if we're DEcrypting we XOR in the ciphertext
@@ -940,6 +1122,50 @@ LC_INTERFACE_FUNCTION(int, lc_aes_gcm_alloc, struct lc_aead_ctx **ctx)
 	return 0;
 }
 
+/*
+ * Anti-reuse window of the deterministic IV construction, kept as a ring
+ * of LC_AES_GCM_DET_IV_WINDOW_BITS bits: invocation index v is recorded at
+ * bit v mod LC_AES_GCM_DET_IV_WINDOW_BITS. Advancing the highest index
+ * clears only the slots of the indices it skips over instead of shifting
+ * the whole bitmap for every message. The invocation field is public (it
+ * is transmitted), so the branches below do not depend on secret data.
+ */
+#define LC_AES_GCM_DET_IV_WINDOW_BITS (LC_AES_GCM_DET_IV_WINDOW_WORDS * 64)
+
+static inline void gcm_det_iv_mark(uint64_t *w, uint64_t v)
+{
+	uint64_t slot = v % LC_AES_GCM_DET_IV_WINDOW_BITS;
+
+	w[slot >> 6] |= UINT64_C(1) << (slot & 63);
+}
+
+static inline int gcm_det_iv_test(const uint64_t *w, uint64_t v)
+{
+	uint64_t slot = v % LC_AES_GCM_DET_IV_WINDOW_BITS;
+
+	return !!(w[slot >> 6] & (UINT64_C(1) << (slot & 63)));
+}
+
+/* Clear the slots of the n indices from v (n < WINDOW_BITS) */
+static void gcm_det_iv_clear(uint64_t *w, uint64_t v, uint64_t n)
+{
+	while (n) {
+		uint64_t slot = v % LC_AES_GCM_DET_IV_WINDOW_BITS;
+		uint64_t bit = slot & 63;
+		uint64_t todo = 64 - bit;
+		uint64_t mask;
+
+		if (todo > n)
+			todo = n;
+		mask = (todo == 64) ? ~UINT64_C(0) :
+				      ((UINT64_C(1) << todo) - 1) << bit;
+		w[slot >> 6] &= ~mask;
+
+		v += todo;
+		n -= todo;
+	}
+}
+
 LC_INTERFACE_FUNCTION(int, lc_aes_gcm_generate_iv, struct lc_aead_ctx *ctx,
 		      const uint8_t *fixed_field, size_t fixed_field_len,
 		      uint8_t *iv, size_t ivlen, enum lc_aes_gcm_iv_type type)
@@ -1024,7 +1250,7 @@ LC_INTERFACE_FUNCTION(int, lc_aes_gcm_generate_iv, struct lc_aead_ctx *ctx,
 			det_gcm_ctx->det_iv_counter = counter;
 			memset(det_gcm_ctx->det_iv_window, 0,
 			       sizeof(det_gcm_ctx->det_iv_window));
-			det_gcm_ctx->det_iv_window[0] = 1;
+			gcm_det_iv_mark(det_gcm_ctx->det_iv_window, counter);
 		} else if (memcmp(det_gcm_ctx->det_iv_fixed, fixed_field,
 				  sizeof(det_gcm_ctx->det_iv_fixed))) {
 			/*
@@ -1035,52 +1261,38 @@ LC_INTERFACE_FUNCTION(int, lc_aes_gcm_generate_iv, struct lc_aead_ctx *ctx,
 			return -EINVAL;
 		} else if (counter > det_gcm_ctx->det_iv_counter) {
 			/*
-			 * New highest value: age the bitmap by the
-			 * advance distance, then record the new highest
-			 * at bit 0. Bit d of the bitmap (word d / 64,
-			 * bit d % 64) records that the counter value
-			 * (det_iv_counter - d) was used.
+			 * New highest value: the indices that the advance
+			 * pushes out of the window share their ring slots
+			 * with the indices det_iv_counter + 1 .. counter,
+			 * which are unused: clear those slots, then record
+			 * the new highest value.
 			 */
 			uint64_t *w = det_gcm_ctx->det_iv_window;
 
 			diff = counter - det_gcm_ctx->det_iv_counter;
-			if (diff >= LC_AES_GCM_DET_IV_WINDOW_WORDS * 64) {
+			if (diff >= LC_AES_GCM_DET_IV_WINDOW_BITS) {
 				memset(w, 0,
 				       sizeof(det_gcm_ctx->det_iv_window));
 			} else {
-				uint64_t words = diff >> 6, bits = diff & 63;
-				int i;
-
-				for (i = LC_AES_GCM_DET_IV_WINDOW_WORDS - 1;
-				     i >= 0; i--) {
-					uint64_t v = 0;
-					int src = i - (int)words;
-
-					if (src >= 0)
-						v = w[src] << bits;
-					if (bits && src >= 1)
-						v |= w[src - 1] >> (64 - bits);
-					w[i] = v;
-				}
+				gcm_det_iv_clear(w,
+						 det_gcm_ctx->det_iv_counter + 1,
+						 diff);
 			}
-			w[0] |= 1;
+			gcm_det_iv_mark(w, counter);
 			det_gcm_ctx->det_iv_counter = counter;
 		} else {
 			uint64_t *w = det_gcm_ctx->det_iv_window;
-			uint64_t word, bit;
 
 			diff = det_gcm_ctx->det_iv_counter - counter;
-			if (diff >= LC_AES_GCM_DET_IV_WINDOW_WORDS * 64) {
+			if (diff >= LC_AES_GCM_DET_IV_WINDOW_BITS) {
 				det_gcm_ctx->external_iv = 1;
 				return -EINVAL;
 			}
-			word = diff >> 6;
-			bit = 1ULL << (diff & 63);
-			if (w[word] & bit) {
+			if (gcm_det_iv_test(w, counter)) {
 				det_gcm_ctx->external_iv = 1;
 				return -EINVAL;
 			}
-			w[word] |= bit;
+			gcm_det_iv_mark(w, counter);
 		}
 
 		if (fixed_field != iv)
@@ -1093,11 +1305,38 @@ LC_INTERFACE_FUNCTION(int, lc_aes_gcm_generate_iv, struct lc_aead_ctx *ctx,
 	}
 
 	gcm_ctx = ctx->aead_state;
-	CKINT(gcm_setkey(gcm_ctx, ctx->key, ctx->keylen));
+	CKINT(gcm_setkey_stored(ctx));
 	CKINT(gcm_setiv(gcm_ctx, iv, ivlen));
 
 	/* The IV was constructed internally */
 	gcm_ctx->gcm_ctx.external_iv = 0;
+
+out:
+	return ret;
+}
+
+LC_INTERFACE_FUNCTION(int, lc_aes_gcm_set_iv, struct lc_aead_ctx *ctx,
+		      const uint8_t *iv, size_t ivlen)
+{
+	struct lc_aes_gcm_cryptor *cryptor;
+	int ret = 0;
+
+	CKNULL(ctx, -EINVAL);
+	CKNULL(ctx->aead_state, -EINVAL);
+	CKNULL(iv, -EINVAL);
+	CKRET(ctx->aead != lc_aes_gcm_aead, -EINVAL);
+	CKRET(!ctx->keylen, -ENOKEY);
+
+	cryptor = ctx->aead_state;
+
+	/* Same as gcm_set_key_iv with the stored key */
+	lc_aes_gcm_selftest();
+	LC_SELFTEST_COMPLETED(lc_aes_gcm_aead->algorithm_type);
+
+	cryptor->gcm_ctx.external_iv = 1;
+
+	CKINT(gcm_setkey_stored(ctx));
+	CKINT(gcm_setiv(cryptor, iv, ivlen));
 
 out:
 	return ret;
