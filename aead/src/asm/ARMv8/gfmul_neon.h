@@ -29,8 +29,9 @@ extern "C" {
 #ifdef LC_HOST_AARCH64
 void gfmul_init_armv8(uint64_t *Htable, const uint64_t Xi[2]);
 void gfmul_armv8(uint64_t Xi[2], const uint64_t *Htable);
-//void gcm_ghash_v8(uint64_t Xi[2], const u128 Htable[16], const uint8_t *inp,
-//		  size_t len);
+/* Xi = (Xi ^ inp[i]) * H for every 16-byte block, len a multiple of 16 */
+void gfmul_armv8_blocks(uint64_t Xi[2], const uint64_t *Htable,
+			const uint8_t *inp, size_t len);
 #else
 static inline void gfmul_init_armv8(uint64_t *Htable, const uint64_t Xi[2])
 {
@@ -42,6 +43,15 @@ static inline void gfmul_armv8(uint64_t Xi[2], const uint64_t *Htable)
 {
 	(void)Xi;
 	(void)Htable;
+}
+
+static inline void gfmul_armv8_blocks(uint64_t Xi[2], const uint64_t *Htable,
+				      const uint8_t *inp, size_t len)
+{
+	(void)Xi;
+	(void)Htable;
+	(void)inp;
+	(void)len;
 }
 #endif
 

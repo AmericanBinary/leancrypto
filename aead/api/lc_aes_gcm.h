@@ -52,6 +52,13 @@ struct lc_gcm_ctx {
 	 * HL[] and HH[] from the variable definitions above.
 	 */
 	void (*gcm_gmult_accel)(uint64_t Xi[2], const uint64_t *Htable);
+	/*
+	 * Optional: GHASH over len bytes (a multiple of 16) with the same
+	 * Htable, Xi = (Xi ^ block) * H for every block, several blocks per
+	 * reduction. Set only together with gcm_gmult_accel.
+	 */
+	void (*gcm_ghash_accel)(uint64_t Xi[2], const uint64_t *Htable,
+				const uint8_t *in, size_t len);
 
 	/* y and buf must be aligned to 64 bits due to accel */
 	uint8_t y[16]; // the current cipher-input IV|Counter value
@@ -66,13 +73,20 @@ struct lc_gcm_ctx {
 	uint64_t det_iv_stride; // invocation field stride (0 acts as 1)
 	uint64_t det_iv_offset; // invocation field residue for this context
 	uint64_t det_iv_counter; // highest invocation index (counter/stride)
-	// anti-reuse bitmap trailing the highest invocation field: bit d
-	// (word d / 64, bit d % 64) records that counter value
-	// (det_iv_counter - d) was used; sized for encryption pipelines
-	// that seal far out of counter order
+	// anti-reuse bitmap over the last (WORDS * 64) invocation indices,
+	// kept as a ring: index v is recorded at bit (v mod (WORDS * 64)),
+	// that is word (v / 64) mod WORDS, bit v % 64. Only the indices
+	// in (det_iv_counter - WORDS * 64, det_iv_counter] are tracked;
+	// sized for encryption pipelines that seal far out of counter order
 	uint64_t det_iv_window[LC_AES_GCM_DET_IV_WINDOW_WORDS];
 	uint8_t det_iv_fixed[4]; // fixed field bound to this context
 	uint8_t det_iv_used : 1; // deterministic IV construction in use
+	// The AES key schedule and the GHASH key in this state were derived
+	// from the key stored in the struct lc_aead_ctx (lc_aead_setkey with
+	// a key and no IV, or an IV construction or lc_aes_gcm_set_iv that
+	// derived them). Set, the IV operations reuse them instead of
+	// deriving them again for every message.
+	uint8_t key_from_stored : 1;
 };
 
 struct lc_aes_gcm_cryptor {
@@ -95,7 +109,7 @@ struct lc_aes_gcm_cryptor {
 extern const struct lc_aead *lc_aes_gcm_aead;
 
 #define _LC_AES_GCM_SET_CTX(name)                                              \
-	_LC_SYM_SET_CTX((&name->sym_ctx), lc_aes, name,                        \
+	_LC_SYM_SET_CTX((&name->sym_ctx), lc_aes_ctr, name,                    \
 			(sizeof(struct lc_aes_gcm_cryptor)))
 
 #define LC_AES_GCM_SET_CTX(name)                                               \
@@ -196,6 +210,25 @@ int lc_aes_gcm_generate_iv(struct lc_aead_ctx *ctx, const uint8_t *fixed_field,
  */
 int lc_aes_gcm_det_iv_stride(struct lc_aead_ctx *ctx, uint64_t stride,
 			     uint64_t offset);
+
+/**
+ * @brief Set the IV of a keyed AES-GCM context for decryption
+ *
+ * The result is the same as lc_aead_setkey(ctx, NULL, 0, iv, ivlen): the
+ * stored key with the given (transmitted) IV, marked as an external IV so
+ * that encryption with it stays refused in FIPS mode. The AES key schedule
+ * and the GHASH key derived from the stored key when it was set are reused
+ * instead of being derived again, which makes the call suitable for every
+ * received message of a session.
+ *
+ * @param [in] ctx GCM context keyed with lc_aead_setkey
+ * @param [in] iv IV received with the message
+ * @param [in] ivlen Length of the IV (at least 4 bytes, 12 recommended)
+ *
+ * @return 0 on success, -ENOKEY without a stored key, < 0 on other errors
+ */
+int lc_aes_gcm_set_iv(struct lc_aead_ctx *ctx, const uint8_t *iv,
+		      size_t ivlen);
 
 /**
  * @brief Allocate stack memory for the AES GCM cryptor context

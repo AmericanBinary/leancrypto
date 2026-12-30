@@ -42,7 +42,7 @@ static int aes_gcm_tester_large(int argc)
 
 	if (argc >= 2) {
 		struct lc_aes_gcm_cryptor *c = aes_gcm->aead_state;
-		c->sym_ctx.sym = lc_aes_c;
+		c->sym_ctx.sym = lc_aes_ctr_c;
 	}
 
 	CKINT(test_mem(&pt, &len));

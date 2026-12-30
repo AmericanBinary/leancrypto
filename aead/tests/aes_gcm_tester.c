@@ -99,7 +99,7 @@ static int lc_aes_gcm_test(int argc)
 
 	if (argc >= 2) {
 		struct lc_aes_gcm_cryptor *c = aes_gcm->aead_state;
-		c->sym_ctx.sym = lc_aes_c;
+		c->sym_ctx.sym = lc_aes_ctr_c;
 	}
 
 	if (lc_aead_setkey(aes_gcm, key, sizeof(key), iv, sizeof(iv)))
